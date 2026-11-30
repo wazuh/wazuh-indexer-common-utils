@@ -3,7 +3,10 @@ package org.opensearch.commons.alerting.model
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 import org.opensearch.common.io.stream.BytesStreamOutput
+import org.opensearch.commons.alerting.builder
+import org.opensearch.commons.alerting.parser
 import org.opensearch.core.common.io.stream.StreamInput
+import org.opensearch.core.xcontent.ToXContent
 
 class DataSourcesTests {
     @Test
@@ -157,5 +160,84 @@ class DataSourcesTests {
         Assertions.assertThrows(IllegalArgumentException::class.java) {
             dataSources(mapOf("match_only_text" to mapOf("analyzer" to "rule_analyzer")))
         }
+    }
+
+    /**
+     * The map Security Analytics sends once rules match whatever their case: each type is lowercased
+     * by default and keeps a case-preserving `cased` sub-field for the `cased` modifier and `|re`.
+     */
+    private val caseInsensitiveMappings = mapOf(
+        "text" to mapOf("analyzer" to "rule_ci_analyzer", "fields.cased.analyzer" to "rule_analyzer"),
+        "keyword" to mapOf("normalizer" to "rule_ci_normalizer", "fields.cased.normalizer" to "rule_ws_normalizer"),
+        "match_only_text" to mapOf("analyzer" to "rule_ci_analyzer", "fields.cased.analyzer" to "rule_analyzer")
+    )
+
+    @Test
+    fun `Test DataSources accepts a sub-field that sets the type's parameter`() {
+        Assertions.assertEquals(caseInsensitiveMappings, dataSources(caseInsensitiveMappings).queryIndexMappingsByType)
+    }
+
+    @Test
+    fun `Test DataSources round-trips sub-field parameters through the stream and XContent`() {
+        val dataSources = dataSources(caseInsensitiveMappings)
+
+        val out = BytesStreamOutput()
+        dataSources.writeTo(out)
+        val sin = StreamInput.wrap(out.bytes().toBytesRef().bytes)
+        Assertions.assertEquals(caseInsensitiveMappings, DataSources(sin).queryIndexMappingsByType)
+
+        val json = dataSources.toXContent(builder(), ToXContent.EMPTY_PARAMS).toString()
+        Assertions.assertEquals(caseInsensitiveMappings, DataSources.parse(parser(json)).queryIndexMappingsByType)
+    }
+
+    @Test
+    fun `Test DataSources rejects a sub-field that sets another type's parameter`() {
+        Assertions.assertThrows(IllegalArgumentException::class.java) {
+            dataSources(
+                mapOf(
+                    "text" to mapOf("analyzer" to "rule_ci_analyzer"),
+                    "keyword" to mapOf("normalizer" to "rule_ci_normalizer", "fields.cased.analyzer" to "rule_analyzer")
+                )
+            )
+        }
+    }
+
+    @Test
+    fun `Test DataSources rejects malformed sub-field keys`() {
+        listOf("fields.cased", "fields..normalizer", "fields.Cased.normalizer", "fields.cased.normalizer.x", "cased.normalizer")
+            .forEach { key ->
+                Assertions.assertThrows(IllegalArgumentException::class.java, {
+                    dataSources(
+                        mapOf(
+                            "text" to mapOf("analyzer" to "rule_ci_analyzer"),
+                            "keyword" to mapOf("normalizer" to "rule_ci_normalizer", key to "rule_ws_normalizer")
+                        )
+                    )
+                }, key)
+            }
+    }
+
+    @Test
+    fun `Test DataSources rejects a sub-field without the field's own parameter`() {
+        Assertions.assertThrows(IllegalArgumentException::class.java) {
+            dataSources(
+                mapOf(
+                    "text" to mapOf("analyzer" to "rule_ci_analyzer"),
+                    "keyword" to mapOf("fields.cased.normalizer" to "rule_ws_normalizer")
+                )
+            )
+        }
+    }
+
+    @Test
+    fun `Test DataSources splits field and sub-field parameters`() {
+        val parameters = caseInsensitiveMappings.getValue("keyword")
+
+        Assertions.assertEquals(mapOf("normalizer" to "rule_ci_normalizer"), DataSources.fieldParameters(parameters))
+        Assertions.assertEquals(
+            mapOf("cased" to mapOf("normalizer" to "rule_ws_normalizer")),
+            DataSources.subFieldParameters(parameters)
+        )
+        Assertions.assertEquals(mapOf<String, Map<String, String>>(), DataSources.subFieldParameters(securityAnalyticsMappings.getValue("keyword")))
     }
 }
