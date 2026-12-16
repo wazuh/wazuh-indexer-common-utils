@@ -60,23 +60,20 @@ data class DataSources(
             require(queryIndex != ScheduledJob.DOC_LEVEL_QUERIES_INDEX) {
                 "Custom query index mappings are configurable only if a custom query index is configured too."
             }
-            require(
-                queryIndexMappingsByType.containsKey("text") &&
-                    queryIndexMappingsByType.get("text")?.size == 1 &&
-                    queryIndexMappingsByType.get("text")!!.containsKey("analyzer")
-            ) {
-                "Custom query index mappings must include a 'text' field mapping whose only parameter is 'analyzer'"
+            require(queryIndexMappingsByType["text"]?.containsKey("analyzer") == true) {
+                "Custom query index mappings must include a 'text' field mapping with an 'analyzer'"
             }
             require(
                 queryIndexMappingsByType.all { (type, parameters) ->
                     val allowedParameter = ALLOWED_QUERY_INDEX_MAPPING_PARAMETER_BY_TYPE[type]
                     allowedParameter != null &&
-                        parameters.size == 1 &&
-                        parameters.containsKey(allowedParameter)
+                        parameters.containsKey(allowedParameter) &&
+                        parameters.keys.all { it == allowedParameter || isSubFieldParameter(it, allowedParameter) }
                 }
             ) {
                 "Custom query index mappings are configurable only for 'text' and 'match_only_text' " +
-                    "fields ('analyzer') and 'keyword' fields ('normalizer')"
+                    "fields ('analyzer') and 'keyword' fields ('normalizer'), each optionally with sub-fields " +
+                    "that set the same parameter ('fields.<name>.analyzer' or 'fields.<name>.normalizer')"
             }
         }
     }
@@ -152,7 +149,8 @@ data class DataSources(
 
     companion object {
         /**
-         * The single mapping parameter each source field type may configure on its query index copy.
+         * The mapping parameter each source field type may configure on its query index copy, and on
+         * the sub-fields of that copy (see [isSubFieldParameter]).
          *
          * A detector sends this map for every rule field, so a type missing from here is not a
          * rejected option but a failed detector: the `init` block below runs on construction, on
@@ -170,6 +168,42 @@ data class DataSources(
             "keyword" to "normalizer",
             "match_only_text" to "analyzer"
         )
+
+        /** Prefix of a query index mapping parameter that configures a sub-field instead of the field. */
+        const val QUERY_INDEX_SUB_FIELD_PREFIX = "fields."
+
+        private val SUB_FIELD_PARAMETER = Regex("""^fields\.([a-z][a-z0-9_]*)\.([a-z_]+)$""")
+
+        /**
+         * Whether [key] configures [parameter] on a sub-field: `fields.<name>.<parameter>`.
+         *
+         * A sub-field is a second form of the same source field in the query index, a multi-field
+         * that indexes the same value with another analysis. Security Analytics uses one to keep a
+         * case-preserving form next to the lowercased one that rules match by default.
+         */
+        @JvmStatic
+        fun isSubFieldParameter(key: String, parameter: String): Boolean =
+            SUB_FIELD_PARAMETER.matchEntire(key)?.groupValues?.get(2) == parameter
+
+        /**
+         * The sub-fields that [parameters] configure, by sub-field name, each with the parameters
+         * set on it: `{"fields.cased.normalizer": "n"}` gives `{"cased": {"normalizer": "n"}}`.
+         */
+        @JvmStatic
+        fun subFieldParameters(parameters: Map<String, String>): Map<String, Map<String, String>> {
+            val subFields = linkedMapOf<String, MutableMap<String, String>>()
+            parameters.forEach { (key, value) ->
+                SUB_FIELD_PARAMETER.matchEntire(key)?.let {
+                    subFields.getOrPut(it.groupValues[1]) { linkedMapOf() }[it.groupValues[2]] = value
+                }
+            }
+            return subFields
+        }
+
+        /** The parameters of [parameters] that apply to the field itself, without the sub-fields. */
+        @JvmStatic
+        fun fieldParameters(parameters: Map<String, String>): Map<String, String> =
+            parameters.filterKeys { !it.startsWith(QUERY_INDEX_SUB_FIELD_PREFIX) }
 
         const val QUERY_INDEX_FIELD = "query_index"
         const val FINDINGS_INDEX_FIELD = "findings_index"
